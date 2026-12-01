@@ -1,0 +1,102 @@
+name: OpenBot source and Docker preflight - no API keys
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: openbot-offline-preflight
+  cancel-in-progress: false
+jobs:
+  inspect-public-source-and-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Read public OpenBot source without executing it
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git clone --depth 1 https://github.com/CopilotKit/OpenBot.git /tmp/openbot-public-source
+          git -C /tmp/openbot-public-source rev-parse HEAD | tee openbot_commit.txt
+          python3 - <<'PY' | tee openbot_routes.json
+          import json
+          from pathlib import Path
+          root = Path('/tmp/openbot-public-source')
+          docs = (root / 'docs/configuration.md').read_text(encoding='utf-8')
+          compose = (root / 'docker-compose.yml').read_text(encoding='utf-8')
+          sample = (root / '.env.example').read_text(encoding='utf-8')
+          markers = {
+              'OPENAI_BASE_URL': docs.count('OPENAI_BASE_URL'),
+              'OPENAI_CONTAINER_BASE_URL': docs.count('OPENAI_CONTAINER_BASE_URL'),
+              'BOT_MODEL': docs.count('BOT_MODEL'),
+              'ROUTER_MODEL': docs.count('ROUTER_MODEL'),
+              'COPILOTKIT_OPENAI_API': docs.count('COPILOTKIT_OPENAI_API'),
+              'ANTHROPIC_BASE_URL': docs.count('ANTHROPIC_BASE_URL'),
+              'GOOGLE_GENERATIVE_AI_BASE_URL': docs.count('GOOGLE_GENERATIVE_AI_BASE_URL'),
+          }
+          compose_has_container_override = 'OPENAI_CONTAINER_BASE_URL' in compose
+          sample_has_container_override = 'OPENAI_CONTAINER_BASE_URL' in sample
+          result = {
+              'scope': 'PUBLIC_SOURCE_READ_ONLY_NO_OPENBOT_EXECUTION',
+              'docs_configuration_markers': markers,
+              'compose_container_override_visible': compose_has_container_override,
+              'env_example_container_override_visible': sample_has_container_override,
+              'read_only_source': True,
+              'provider_api_requests': 0
+          }
+          print(json.dumps(result, indent=2, sort_keys=True))
+          assert all(count > 0 for count in markers.values()), 'BLOCKED: required configuration markers changed'
+          assert compose_has_container_override, 'BLOCKED: Compose route requires renewed audit'
+          assert sample_has_container_override, 'BLOCKED: example config route requires renewed audit'
+          PY
+      - name: Check Docker cgroup-v2 support and network namespace using isolated TEST container
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker version
+          docker pull python:3.13-alpine
+          docker run --rm -i \
+            --network none \
+            --memory 128m --memory-swap 128m \
+            --cpus 0.5 --pids-limit 64 \
+            --read-only --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user 65534:65534 \
+            python:3.13-alpine python - <<'PY' | tee docker_runtime.json
+          import json, pathlib, sys
+          p = pathlib.Path('/sys/fs/cgroup')
+          names = ('cpu.max','memory.max','pids.max','memory.swap.max')
+          info = {}
+          try:
+              info = {key: (p / key).read_text().strip() for key in names}
+              q, period = map(int, info['cpu.max'].split())
+              cpu_ok = q > 0 and period > 0 and q/period <= 0.500001
+              memory_ok = 0 < int(info['memory.max']) <= 134217728
+              pids_ok = 0 < int(info['pids.max']) <= 64
+              swap_ok = int(info['memory.swap.max']) == 0
+              v4 = pathlib.Path('/proc/net/route').read_text().splitlines()[1:]
+              no_ipv4_default = not any(len(x.split()) > 1 and x.split()[1]=='00000000' for x in v4)
+              v6p=pathlib.Path('/proc/net/ipv6_route')
+              v6=v6p.read_text().splitlines() if v6p.exists() else []
+              no_ipv6_default=not any(len(x.split())>1 and x.split()[0]=='0'*32 and x.split()[1]=='00' for x in v6)
+              passed = all((cpu_ok,memory_ok,pids_ok,swap_ok,no_ipv4_default,no_ipv6_default))
+          except (OSError, ValueError, KeyError):
+              passed = False
+          print(json.dumps({
+              'scope':'ISOLATED_TEST_CONTAINER_ONLY_NOT_OPENBOT',
+              'cgroup_v2':info,
+              'no_default_route': no_ipv4_default and no_ipv6_default if 'no_ipv4_default' in locals() and 'no_ipv6_default' in locals() else None,
+              'passed':passed,'provider_api_requests':0
+          }, indent=2, sort_keys=True))
+          if not passed: sys.exit(2)
+          PY
+      - name: Preserve evidence even when a check fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openbot-source-docker-preflight
+          path: |
+            openbot_commit.txt
+            openbot_routes.json
+            docker_runtime.json
+          if-no-files-found: warn
+          retention-days: 3
