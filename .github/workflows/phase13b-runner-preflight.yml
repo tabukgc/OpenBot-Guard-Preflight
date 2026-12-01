@@ -1,0 +1,109 @@
+name: Phase 13B - synthetic two-container runner preflight
+on:
+  workflow_dispatch:
+    inputs:
+      free_quota_confirmed:
+        description: Confirm no billable usage and no private source in this test
+        type: boolean
+        required: true
+        default: false
+permissions: {}
+jobs:
+  preflight:
+    if: inputs.free_quota_confirmed == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check runner and two isolated synthetic containers
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          image=python@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+          docker info --format 'Driver={{.CgroupDriver}} Version={{.CgroupVersion}} CPU={{.CPUCfsQuota}} Memory={{.MemoryLimit}} PIDs={{.PidsLimit}}'
+          test "$(docker info --format '{{.CgroupVersion}}')" = 2
+          test "$(docker info --format '{{.CgroupDriver}}')" != none
+          test "$(docker info --format '{{.CPUCfsQuota}} {{.MemoryLimit}} {{.PidsLimit}}')" = 'true true true'
+          docker pull "$image"
+          docker image inspect --format '{{json .RepoDigests}} {{.Architecture}}' "$image"
+          stage=$(mktemp -d)
+          g= c=
+          cleanup() {
+            if [[ -n "$c" ]]; then docker logs "$c" 2>&1 || true; docker rm -f "$c" >/dev/null || true; fi
+            if [[ -n "$g" ]]; then docker logs "$g" 2>&1 || true; docker rm -f "$g" >/dev/null || true; fi
+            rm -rf -- "$stage"
+          }
+          trap cleanup EXIT
+          chmod 755 "$stage"
+          cat > "$stage/probe.py" <<'PYCODE'
+          import errno, json, os, pathlib, socket, sys
+          from http.server import HTTPServer, BaseHTTPRequestHandler
+          from http.client import HTTPConnection
+          P = pathlib.Path
+
+          def require(ok, reason):
+              if not ok:
+                  raise RuntimeError(reason)
+
+          def runtime():
+              c = P('/sys/fs/cgroup')
+              limits = {k:(c/k).read_text().strip() for k in ('cpu.max','memory.max','pids.max','memory.swap.max')}
+              status = dict(x.split(':',1) for x in P('/proc/self/status').read_text().splitlines() if ':' in x)
+              interfaces = sorted(n for _,n in socket.if_nameindex())
+              routes4 = P('/proc/net/route').read_text()
+              routes6 = P('/proc/net/ipv6_route').read_text()
+              print(json.dumps({'role':sys.argv[1],'limits':limits,'uid':os.getuid(),'gid':os.getgid(),'interfaces':interfaces,'routes4':routes4,'routes6':routes6,'cap_eff':status['CapEff'].strip(),'no_new_privs':status['NoNewPrivs'].strip()}),flush=True)
+              q,period = map(int,limits['cpu.max'].split())
+              require(q>0 and period>0 and q*2==period,'CPU mismatch')
+              require(limits['memory.max']=='134217728' and limits['pids.max']=='64' and limits['memory.swap.max']=='0','resource mismatch')
+              require(os.getuid()==os.getgid()==65534,'UID/GID')
+              require(all(int(status[k],16)==0 for k in ('CapInh','CapPrm','CapEff','CapBnd','CapAmb')) and status['NoNewPrivs'].strip()=='1','privileges')
+              require(interfaces==['lo'],'unexpected interfaces')
+              require(not routes4.splitlines()[1:],'IPv4 routes')
+              require(not any(r.split()[0]=='0'*32 and r.split()[1]=='00' and int(r.split()[8],16)&1 and not int(r.split()[8],16)&0x200 for r in routes6.splitlines()),'IPv6 routes')
+              for fam,addr in [(socket.AF_INET,('192.0.2.1',443)),(socket.AF_INET6,('2001:db8::1',443,0,0))]:
+                  with socket.socket(fam,socket.SOCK_STREAM) as s:
+                      s.settimeout(2)
+                      try: s.connect(addr)
+                      except OSError as e: require(e.errno==errno.ENETUNREACH,'unexpected external probe result: '+str(e.errno))
+                      else: raise RuntimeError('external probe unexpectedly connected')
+              require(not P('/var/run/docker.sock').exists(),'Docker socket present')
+              mountinfo=P('/proc/self/mountinfo').read_text().splitlines()
+              require(any(r.split()[4]=='/' and 'ro' in r.split()[5].split(',') for r in mountinfo),'root not read-only')
+
+          runtime()
+          state=P('/tmp/phase13b-fixture')
+          if sys.argv[1]=='gateway':
+              state.write_text('synthetic-only')
+              class Handler(BaseHTTPRequestHandler):
+                  def do_GET(self):
+                      body=b'fixture-ok'
+                      self.send_response(200); self.send_header('Content-Length',str(len(body))); self.end_headers(); self.wfile.write(body)
+              with HTTPServer(('127.0.0.1',8788),Handler) as server:
+                  print('READY',flush=True)
+                  server.serve_forever()
+          elif sys.argv[1]=='client':
+              require(not state.exists(),'client can see gateway state')
+              conn=HTTPConnection('127.0.0.1',8788,timeout=5)
+              try:
+                  conn.request('GET','/'); resp=conn.getresponse(); require(resp.status==200 and resp.read()==b'fixture-ok','loopback integration')
+              finally: conn.close()
+              print('PASS: SYNTHETIC TWO-CONTAINER RUNNER PREFLIGHT ONLY',flush=True)
+          else: raise RuntimeError('unknown role')
+          PYCODE
+          chmod 644 "$stage/probe.py"
+          common=(--memory 128m --memory-swap 128m --cpus 0.5 --pids-limit 64 --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 --mount "type=bind,src=$stage,dst=/lab,readonly" --pull never)
+          g=$(docker create "${common[@]}" --network none --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777 "$image" python -B -u /lab/probe.py gateway)
+          docker start "$g" >/dev/null
+          ready=0
+          for i in {1..20}; do
+            if docker logs "$g" 2>&1 | grep -qx READY; then ready=1; break; fi
+            test "$(docker inspect --format '{{.State.Running}}' "$g")" = true
+            sleep 1
+          done
+          test "$ready" = 1
+          c=$(docker create "${common[@]}" --network "container:$g" "$image" python -B -u /lab/probe.py client)
+          for id in "$g" "$c"; do
+            docker inspect --format '{{json .HostConfig}}' "$id"
+          done
+          docker start -a "$c"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$c")" = 0
