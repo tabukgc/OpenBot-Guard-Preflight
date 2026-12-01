@@ -1,0 +1,160 @@
+name: OpenBot Guard Preflight V2 - no API keys
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+
+    steps:
+      - name: Inspect public source without executing it
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p evidence
+          git clone --depth 1 https://github.com/CopilotKit/OpenBot.git source
+          git -C source rev-parse HEAD | tee evidence/source-sha.txt
+          git -C source ls-files > evidence/source-files.txt
+
+      - name: Verify isolated test container
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker version | tee evidence/docker-version.txt
+
+          image=python@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+
+          docker pull "$image"
+
+          cid=$(docker create -i \
+            --network none \
+            --memory 128m \
+            --memory-swap 128m \
+            --cpus 0.5 \
+            --pids-limit 64 \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            --user 65534:65534 \
+            "$image" python -)
+
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+
+          docker inspect --format '{{json .HostConfig}}' "$cid" > evidence/host-config.json
+
+          test "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "$cid")" = none
+
+          docker start -ai "$cid" <<'PY' | tee evidence/runtime.json
+          import errno
+          import json
+          import pathlib
+          import socket
+          import sys
+
+          p = pathlib.Path('/sys/fs/cgroup')
+
+          names = (
+              'cpu.max',
+              'memory.max',
+              'pids.max',
+              'memory.swap.max'
+          )
+
+          info = {
+              k: (p / k).read_text().strip()
+              for k in names
+          }
+
+          q, period = map(int, info['cpu.max'].split())
+
+          interfaces = sorted(
+              name for _, name in socket.if_nameindex()
+          )
+
+          routes4 = pathlib.Path('/proc/net/route').read_text()
+
+          routes6 = pathlib.Path('/proc/net/ipv6_route')
+
+          raw6 = routes6.read_text() if routes6.exists() else ''
+
+          default4 = [
+              r for r in routes4.splitlines()[1:]
+              if r.split()[1] == '00000000'
+              and r.split()[7] == '00000000'
+              and int(r.split()[3], 16) & 1
+              and not int(r.split()[3], 16) & 0x200
+          ]
+
+          default6 = [
+              r for r in raw6.splitlines()
+              if r.split()[0] == '0' * 32
+              and r.split()[1] == '00'
+              and int(r.split()[8], 16) & 1
+              and not int(r.split()[8], 16) & 0x200
+          ]
+
+          probes = {}
+
+          targets = [
+              (socket.AF_INET, ('192.0.2.1', 443)),
+              (socket.AF_INET6, ('2001:db8::1', 443, 0, 0))
+          ]
+
+          for family, addr in targets:
+              try:
+                  with socket.socket(family, socket.SOCK_STREAM) as s:
+                      s.settimeout(2)
+                      s.connect(addr)
+
+                  probes[str(family)] = {
+                      'blocked': False
+                  }
+
+              except OSError as e:
+                  probes[str(family)] = {
+                      'errno': e.errno,
+                      'blocked': e.errno in (
+                          errno.ENETUNREACH,
+                          errno.EHOSTUNREACH,
+                          errno.EAFNOSUPPORT,
+                          errno.EADDRNOTAVAIL
+                      )
+                  }
+
+          checks = {
+              'cpu': q > 0 and period > 0 and q / period <= 0.500001,
+              'memory': 0 < int(info['memory.max']) <= 134217728,
+              'pids': 0 < int(info['pids.max']) <= 64,
+              'swap': int(info['memory.swap.max']) == 0,
+              'interfaces': interfaces == ['lo'],
+              'routes': not default4 and not default6,
+              'probes': all(x['blocked'] for x in probes.values())
+          }
+
+          passed = all(checks.values())
+
+          print(json.dumps({
+              'scope': 'TEST_CONTAINER_ONLY',
+              'cgroup': info,
+              'interfaces': interfaces,
+              'routes4': routes4,
+              'routes6': raw6,
+              'probes': probes,
+              'checks': checks,
+              'passed': passed
+          }, indent=2))
+
+          sys.exit(0 if passed else 2)
+          PY
+
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openbot-preflight-v2-evidence
+          path: evidence/
