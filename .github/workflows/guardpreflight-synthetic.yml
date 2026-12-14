@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      TEST_IMAGE: docker.io/library/python@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+      TEST_IMAGE_TAG: docker.io/library/python:3.14-alpine
       TRIVY_VERSION: '0.77.0'
       TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
     steps:
@@ -26,7 +26,11 @@ jobs:
           work=$(mktemp -d)
           trap 'rm -rf -- "$work"' EXIT
           docker version --format 'Docker server={{.Server.Version}}'
-          docker pull "$TEST_IMAGE"
+          docker pull "$TEST_IMAGE_TAG"
+          TEST_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' "$TEST_IMAGE_TAG")
+          [[ "$TEST_IMAGE" =~ ^(docker\.io/library/|library/)?python@sha256:[0-9a-f]{64}$ ]]
+          echo "TEST_IMAGE=$TEST_IMAGE" >> "$GITHUB_ENV"
+          echo "RESOLVED_IMAGE=$TEST_IMAGE"
           docker image inspect --format 'Image digests={{json .RepoDigests}}' "$TEST_IMAGE"
           docker save "$TEST_IMAGE" -o "$work/image.tar"
           curl --fail --silent --show-error --location --retry 2 --max-time 120 \
