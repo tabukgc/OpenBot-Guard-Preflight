@@ -1,0 +1,123 @@
+[
+  {
+    "HostConfig": {
+      "NetworkMode": "none",
+      "Memory": 134217728,
+      "MemorySwap": 134217728,
+      "PidsLimit": 64,
+      "NanoCpus": 500000000,
+      "Privileged": false,
+      "ReadonlyRootfs": true,
+      "CapDrop": [
+        "ALL"
+      ],
+      "CapAdd": null,
+      "SecurityOpt": [
+        "no-new-privileges:true"
+      ],
+      "PidMode": "",
+      "IpcMode": "private",
+      "UTSMode": "",
+      "CgroupnsMode": "private",
+      "Binds": null,
+      "Mounts": null,
+      "VolumesFrom": null,
+      "Tmpfs": null,
+      "Devices": [],
+      "DeviceRequests": null,
+      "DeviceCgroupRules": null,
+      "Runtime": "runc",
+      "PublishAllPorts": false,
+      "PortBindings": {},
+      "GroupAdd": null,
+      "UsernsMode": "",
+      "MaskedPaths": [
+        "/proc/acpi",
+        "/proc/asound",
+        "/proc/kcore",
+        "/proc/keys",
+        "/proc/latency_stats",
+        "/proc/sched_debug",
+        "/proc/scsi",
+        "/proc/timer_list",
+        "/proc/timer_stats",
+        "/sys/firmware"
+      ],
+      "ReadonlyPaths": [
+        "/proc/bus",
+        "/proc/fs",
+        "/proc/irq",
+        "/proc/sys",
+        "/proc/sysrq-trigger"
+      ],
+      "LogConfig": {
+        "Type": "json-file",
+        "Config": {
+          "max-size": "10m",
+          "max-file": "3"
+        }
+      },
+      "ShmSize": 67108864,
+      "Sysctls": null,
+      "Ulimits": null,
+      "OomKillDisable": false,
+      "OomScoreAdj": 0,
+      "MemoryReservation": 0,
+      "CpuPeriod": 0,
+      "CpuQuota": 0,
+      "CpuRealtimePeriod": 0,
+      "CpuRealtimeRuntime": 0,
+      "CpuShares": 0,
+      "CpusetCpus": "",
+      "CpusetMems": "",
+      "CgroupParent": "",
+      "Annotations": null,
+      "Links": null,
+      "Dns": null,
+      "ExtraHosts": null,
+      "VolumeDriver": "",
+      "InitPath": "",
+      "DnsOptions": null,
+      "DnsSearch": null,
+      "KernelMemory": 0,
+      "KernelMemoryTCP": 0,
+      "StorageOpt": null,
+      "Isolation": "",
+      "RestartPolicy": {
+        "Name": "no",
+        "MaximumRetryCount": 0
+      }
+    },
+    "Config": {
+      "User": "65534:65534",
+      "Volumes": null,
+      "ExposedPorts": null
+    },
+    "Mounts": [],
+    "NetworkSettings": {
+      "IPAddress": "",
+      "GlobalIPv6Address": "",
+      "Ports": {},
+      "Networks": {
+        "none": {
+          "IPAddress": "",
+          "GlobalIPv6Address": "",
+          "Gateway": "",
+          "IPv6Gateway": "",
+          "MacAddress": "",
+          "IPPrefixLen": 0,
+          "GlobalIPv6PrefixLen": 0,
+          "Aliases": null,
+          "DNSNames": null,
+          "Links": null
+        }
+      },
+      "Gateway": "",
+      "IPv6Gateway": "",
+      "MacAddress": "",
+      "IPPrefixLen": 0,
+      "GlobalIPv6PrefixLen": 0
+    },
+    "AppArmorProfile": "docker-default"
+  }
+]

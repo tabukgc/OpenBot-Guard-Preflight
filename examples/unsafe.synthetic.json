@@ -1,0 +1,114 @@
+[
+  {
+    "HostConfig": {
+      "NetworkMode": "host",
+      "Memory": 0,
+      "MemorySwap": -1,
+      "PidsLimit": -1,
+      "NanoCpus": 0,
+      "Privileged": true,
+      "ReadonlyRootfs": false,
+      "CapDrop": null,
+      "CapAdd": [
+        "SYS_ADMIN"
+      ],
+      "SecurityOpt": [
+        "seccomp=unconfined"
+      ],
+      "PidMode": "host",
+      "IpcMode": "host",
+      "UTSMode": "",
+      "CgroupnsMode": "host",
+      "Binds": [
+        "/var/run/docker.sock:/var/run/docker.sock"
+      ],
+      "Mounts": null,
+      "VolumesFrom": null,
+      "Tmpfs": null,
+      "Devices": [
+        {
+          "PathOnHost": "/dev/example"
+        }
+      ],
+      "DeviceRequests": null,
+      "DeviceCgroupRules": null,
+      "Runtime": "custom",
+      "PublishAllPorts": true,
+      "PortBindings": {},
+      "GroupAdd": [
+        "0"
+      ],
+      "UsernsMode": "host",
+      "MaskedPaths": [],
+      "ReadonlyPaths": [],
+      "LogConfig": {
+        "Type": "fluentd",
+        "Config": {
+          "fluentd-address": "203.0.113.1:24224"
+        }
+      },
+      "ShmSize": 8589934592,
+      "Sysctls": {
+        "net.ipv4.ip_forward": "1"
+      },
+      "Ulimits": [
+        {
+          "Name": "nofile",
+          "Soft": 1048576,
+          "Hard": 1048576
+        }
+      ],
+      "OomKillDisable": true,
+      "OomScoreAdj": -1000,
+      "CpuPeriod": 100000,
+      "CpuQuota": 800000,
+      "CpuRealtimeRuntime": 950000,
+      "CgroupParent": "/",
+      "Annotations": {
+        "example": "x"
+      },
+      "Links": [
+        "other:other"
+      ],
+      "Dns": [
+        "8.8.8.8"
+      ],
+      "ExtraHosts": [
+        "x:1.2.3.4"
+      ],
+      "RestartPolicy": {
+        "Name": "always",
+        "MaximumRetryCount": 0
+      }
+    },
+    "Config": {
+      "User": "0:0",
+      "Volumes": {
+        "/data": {}
+      },
+      "ExposedPorts": {
+        "80/tcp": {}
+      }
+    },
+    "Mounts": [],
+    "NetworkSettings": {
+      "IPAddress": "172.17.0.2",
+      "Ports": {
+        "80/tcp": [
+          {
+            "HostIp": "0.0.0.0",
+            "HostPort": "8080"
+          }
+        ]
+      },
+      "Networks": {
+        "bridge": {
+          "IPAddress": "172.17.0.2"
+        }
+      },
+      "Gateway": "172.17.0.1",
+      "IPv6Gateway": "fd00::1"
+    },
+    "AppArmorProfile": "unconfined"
+  }
+]
