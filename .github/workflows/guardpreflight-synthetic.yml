@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      TEST_IMAGE_TAG: docker.io/library/python:3.14-alpine
+      TEST_IMAGE_TAG: docker.io/library/alpine:3.25.0
       TRIVY_VERSION: '0.77.0'
       TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
     steps:
@@ -28,7 +28,7 @@ jobs:
           docker version --format 'Docker server={{.Server.Version}}'
           docker pull "$TEST_IMAGE_TAG"
           TEST_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' "$TEST_IMAGE_TAG")
-          [[ "$TEST_IMAGE" =~ ^(docker\.io/library/|library/)?python@sha256:[0-9a-f]{64}$ ]]
+          [[ "$TEST_IMAGE" =~ ^(docker\.io/library/|library/)?alpine@sha256:[0-9a-f]{64}$ ]]
           echo "TEST_IMAGE=$TEST_IMAGE" >> "$GITHUB_ENV"
           echo "RESOLVED_IMAGE=$TEST_IMAGE"
           docker image inspect --format 'Image digests={{json .RepoDigests}}' "$TEST_IMAGE"
@@ -70,39 +70,41 @@ jobs:
           }
           trap cleanup EXIT
           docker info --format 'cgroups={{.CgroupVersion}} driver={{.CgroupDriver}}'
-          probe=$(cat <<'PY'
-          import json,os,pathlib,socket,errno
-          p=pathlib.Path('/sys/fs/cgroup')
-          fields={k:(p/k).read_text().strip() for k in ('cpu.max','memory.max','memory.swap.max','pids.max')}
-          q,period=map(int,fields['cpu.max'].split())
-          status=dict(x.split(':',1) for x in pathlib.Path('/proc/self/status').read_text().splitlines() if ':' in x)
-          interfaces=sorted(n for _,n in socket.if_nameindex())
-          probes={}
-          for fam,addr in ((socket.AF_INET,('192.0.2.1',443)),(socket.AF_INET6,('2001:db8::1',443,0,0))):
-              try:
-                  with socket.socket(fam,socket.SOCK_STREAM) as sock:
-                      sock.settimeout(2); sock.connect(addr)
-                  probes[str(fam)]=False
-              except OSError as e:
-                  probes[str(fam)]=e.errno in (errno.ENETUNREACH,errno.EHOSTUNREACH,errno.EAFNOSUPPORT,errno.EADDRNOTAVAIL)
-          checks={'cpu':q>0 and period>0 and q*2==period,'memory':fields['memory.max']=='134217728',
-                  'swap':fields['memory.swap.max']=='0','pids':fields['pids.max']=='64',
-                  'uid_gid':os.getuid()==os.getgid()==65534,'capabilities':all(int(status[k],16)==0 for k in ('CapInh','CapPrm','CapEff','CapBnd','CapAmb')),
-                  'no_new_privileges':status['NoNewPrivs'].strip()=='1','loopback_only':interfaces==['lo'],
-                  'ipv4_ipv6_blocked':all(probes.values()),'no_docker_socket':not pathlib.Path('/var/run/docker.sock').exists(),
-                  'read_only_root':any(x.split()[4]=='/' and 'ro' in x.split()[5].split(',') for x in pathlib.Path('/proc/self/mountinfo').read_text().splitlines())}
-          print('RUNTIME_SUMMARY='+json.dumps({'checks':checks,'limits':fields,'interfaces':interfaces,'scope':'SYNTHETIC_CONTAINER_ONLY'},sort_keys=True),flush=True)
-          if not all(checks.values()): raise SystemExit(2)
-          PY
+          probe=$(cat <<'SH'
+          set -u
+          fail=0
+          ck() {
+            name=$1; shift
+            if "$@"; then echo "RUNTIME_CHECK=$name:PASS"; else echo "RUNTIME_CHECK=$name:FAIL"; fail=1; fi
+          }
+          c=/sys/fs/cgroup
+          ck cpu awk '{exit !($1>0 && $2>0 && $1*2==$2)}' "$c/cpu.max"
+          ck memory test "$(cat "$c/memory.max")" = 134217728
+          ck swap test "$(cat "$c/memory.swap.max")" = 0
+          ck pids test "$(cat "$c/pids.max")" = 64
+          ck uid test "$(id -u)" = 65534
+          ck gid test "$(id -g)" = 65534
+          ck capabilities awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):/ {n++; if ($2 !~ /^0+$/) bad=1} END {exit !(n==5 && !bad)}' /proc/self/status
+          ck no_new_privileges awk '/^NoNewPrivs:/ {ok=($2==1)} END {exit !ok}' /proc/self/status
+          ck loopback_only test "$(ls -1 /sys/class/net)" = lo
+          ck no_ipv4_route awk 'END {exit !(NR==1)}' /proc/net/route
+          ck no_ipv6_default awk '$1=="00000000000000000000000000000000" && $2=="00" && $10!="lo" {bad=1} END {exit bad}' /proc/net/ipv6_route
+          ck no_docker_socket test ! -e /var/run/docker.sock
+          ck read_only_root awk '$5=="/" && $6 ~ /(^|,)ro(,|$)/ {ok=1} END {exit !ok}' /proc/self/mountinfo
+          blocked() { command -v nc >/dev/null && ! nc -w 2 "$1" 443 </dev/null >/dev/null 2>&1; }
+          ck ipv4_test_address_unreachable blocked 192.0.2.1
+          ck ipv6_test_address_unreachable blocked 2001:db8::1
+          exit "$fail"
+          SH
           )
           safe=$(docker create --pull never --network none --memory 128m --memory-swap 128m \
             --cpus 0.5 --pids-limit 64 --read-only --cap-drop ALL \
             --security-opt no-new-privileges --user 65534:65534 --ipc private \
             --cgroupns private --shm-size 64m --log-driver local --restart no \
-            "$TEST_IMAGE" python -B -u -c "$probe")
+            "$TEST_IMAGE" /bin/sh -c "$probe")
           # Negative configuration is only created, never started, and has no host mounts.
           bad=$(docker create --pull never --network none --memory 128m --memory-swap 128m \
-            --cpus 0.5 --pids-limit 64 --user 0:0 --log-driver local --restart no "$TEST_IMAGE" python -c 'pass')
+            --cpus 0.5 --pids-limit 64 --user 0:0 --log-driver local --restart no "$TEST_IMAGE" /bin/sh -c 'true')
           python3 - "$safe" "$bad" <<'PY'
           import json,subprocess,sys
           keys='NetworkMode Links Dns DnsOptions DnsSearch ExtraHosts LogConfig Memory OomKillDisable OomScoreAdj MemoryReservation KernelMemory KernelMemoryTCP MemorySwap PidsLimit Ulimits NanoCpus CpuPeriod CpuQuota CpuRealtimePeriod CpuRealtimeRuntime CpuShares CpusetCpus CpusetMems Privileged ReadonlyRootfs MaskedPaths ReadonlyPaths CapDrop CapAdd Capabilities SecurityOpt Sysctls Annotations GroupAdd UsernsMode PidMode IpcMode UTSMode CgroupnsMode CgroupParent Isolation Binds Mounts VolumesFrom Tmpfs ShmSize VolumeDriver StorageOpt Devices DeviceRequests DeviceCgroupRules Runtime InitPath RestartPolicy PublishAllPorts PortBindings'.split()
