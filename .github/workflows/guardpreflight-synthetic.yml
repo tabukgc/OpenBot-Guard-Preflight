@@ -131,3 +131,44 @@ jobs:
           test "$(docker inspect --format '{{.State.ExitCode}}' "$safe")" = 0
           test "$(docker inspect --format '{{.State.Status}}' "$bad")" = created
           echo 'LIVE_DOCKER_GATE=PASS_SYNTHETIC_PROFILE_ONLY'
+      - name: Scan a separate official Python runtime image (no candidate or private data)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          docker version --format 'Docker server={{.Server.Version}}'
+          TEST_IMAGE_TAG=docker.io/library/python:3.14-slim-trixie
+          docker pull "$TEST_IMAGE_TAG"
+          TEST_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' "$TEST_IMAGE_TAG")
+          [[ "$TEST_IMAGE" =~ ^(docker\.io/library/|library/)?python@sha256:[0-9a-f]{64}$ ]]
+          echo "RESOLVED_IMAGE=$TEST_IMAGE"
+          docker image inspect --format 'Image digests={{json .RepoDigests}}' "$TEST_IMAGE"
+          docker save "$TEST_IMAGE" -o "$work/image.tar"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "$work/trivy.tar.gz"
+          echo "$TRIVY_SHA256  $work/trivy.tar.gz" | sha256sum --check --strict
+          tar --extract --gzip --file "$work/trivy.tar.gz" --directory "$work" trivy
+          export TRIVY_CACHE_DIR="$work/cache"
+          "$work/trivy" --version
+          "$work/trivy" image --input "$work/image.tar" --scanners vuln --format json \
+            --output "$work/scan.json" --exit-code 0 --timeout 7m
+          python3 - "$work" <<'PY'
+          import json, pathlib, sys, collections
+          p=pathlib.Path(sys.argv[1])
+          report=json.loads((p/'scan.json').read_text())
+          meta=json.loads((p/'cache/db/metadata.json').read_text())
+          results=report.get('Results') or []
+          if not results or not meta.get('UpdatedAt'):
+              raise SystemExit('CVE_INCOMPLETE: no results or database timestamp')
+          vulns=[v for r in results for v in (r.get('Vulnerabilities') or [])]
+          counts=dict(collections.Counter(v.get('Severity','UNKNOWN') for v in vulns))
+          blocked=[{'id':v.get('VulnerabilityID'),'severity':v.get('Severity'),'fix_available':bool(v.get('FixedVersion'))}
+                   for v in vulns if v.get('Severity')=='CRITICAL' or (v.get('Severity')=='HIGH' and v.get('FixedVersion'))]
+          print('CVE_SUMMARY='+json.dumps({'status':'SCAN_COMPLETED','scanner':'Trivy','db_updated_at':meta['UpdatedAt'],
+                                         'result_targets':len(results),'severity_counts':counts,
+                                         'blocking_findings':blocked,'scope':'PINNED_PYTHON_RUNTIME_IMAGE_ONLY'},sort_keys=True),flush=True)
+          if blocked:
+              raise SystemExit('CVE_GATE_FAIL: critical or fixable high finding; publication gate blocked')
+          PY
