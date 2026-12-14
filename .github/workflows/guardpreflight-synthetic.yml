@@ -131,21 +131,23 @@ jobs:
           test "$(docker inspect --format '{{.State.ExitCode}}' "$safe")" = 0
           test "$(docker inspect --format '{{.State.Status}}' "$bad")" = created
           echo 'LIVE_DOCKER_GATE=PASS_SYNTHETIC_PROFILE_ONLY'
-      - name: Scan a separate official Python runtime image (no candidate or private data)
+      - name: Scan Python installed from Alpine signed packages (no candidate or private data)
         shell: bash
         run: |
           set -Eeuo pipefail
           umask 077
           work=$(mktemp -d)
           trap 'rm -rf -- "$work"' EXIT
-          docker version --format 'Docker server={{.Server.Version}}'
-          TEST_IMAGE_TAG=docker.io/library/python:3.14-slim-trixie
-          docker pull "$TEST_IMAGE_TAG"
-          TEST_IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' "$TEST_IMAGE_TAG")
-          [[ "$TEST_IMAGE" =~ ^(docker\.io/library/|library/)?python@sha256:[0-9a-f]{64}$ ]]
-          echo "RESOLVED_IMAGE=$TEST_IMAGE"
-          docker image inspect --format 'Image digests={{json .RepoDigests}}' "$TEST_IMAGE"
-          docker save "$TEST_IMAGE" -o "$work/image.tar"
+          # Build only from the synthetic base that already passed its scan.
+          # apk verifies signed official Alpine packages; no candidate source is copied.
+          base="$TEST_IMAGE"
+          [[ "$base" =~ ^(docker\.io/library/|library/)?alpine@sha256:[0-9a-f]{64}$ ]]
+          printf 'FROM %s\nRUN apk add --no-cache python3\n' "$base" > "$work/Dockerfile"
+          docker build --pull=false --no-cache -t guardpreflight-runtime-scan:local "$work"
+          runtime_id=$(docker image inspect --format '{{.Id}}' guardpreflight-runtime-scan:local)
+          [[ "$runtime_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "RESOLVED_RUNTIME_ID=$runtime_id"
+          docker save guardpreflight-runtime-scan:local -o "$work/image.tar"
           curl --fail --silent --show-error --location --retry 2 --max-time 120 \
             "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "$work/trivy.tar.gz"
           echo "$TRIVY_SHA256  $work/trivy.tar.gz" | sha256sum --check --strict
@@ -168,7 +170,8 @@ jobs:
                    for v in vulns if v.get('Severity')=='CRITICAL' or (v.get('Severity')=='HIGH' and v.get('FixedVersion'))]
           print('CVE_SUMMARY='+json.dumps({'status':'SCAN_COMPLETED','scanner':'Trivy','db_updated_at':meta['UpdatedAt'],
                                          'result_targets':len(results),'severity_counts':counts,
-                                         'blocking_findings':blocked,'scope':'PINNED_PYTHON_RUNTIME_IMAGE_ONLY'},sort_keys=True),flush=True)
+                                         'blocking_findings':blocked,'scope':'ALPINE_PYTHON_RUNTIME_IMAGE_ONLY'},sort_keys=True),flush=True)
           if blocked:
               raise SystemExit('CVE_GATE_FAIL: critical or fixable high finding; publication gate blocked')
           PY
+          docker run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges --user 65534:65534 --memory 128m --memory-swap 128m --pids-limit 64 --cpus 0.5 "$runtime_id" python3 --version
