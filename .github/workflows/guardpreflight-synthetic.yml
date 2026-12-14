@@ -1,0 +1,127 @@
+name: GuardPreflight synthetic Docker and CVE gate
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/guardpreflight-synthetic.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: guardpreflight-synthetic-only
+  cancel-in-progress: false
+jobs:
+  synthetic:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TEST_IMAGE: docker.io/library/python@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+      TRIVY_VERSION: '0.77.0'
+      TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+    steps:
+      - name: Scan only the pinned synthetic image (no private data)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          docker version --format 'Docker server={{.Server.Version}}'
+          docker pull "$TEST_IMAGE"
+          docker image inspect --format 'Image digests={{json .RepoDigests}}' "$TEST_IMAGE"
+          docker save "$TEST_IMAGE" -o "$work/image.tar"
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "$work/trivy.tar.gz"
+          echo "$TRIVY_SHA256  $work/trivy.tar.gz" | sha256sum --check --strict
+          tar --extract --gzip --file "$work/trivy.tar.gz" --directory "$work" trivy
+          export TRIVY_CACHE_DIR="$work/cache"
+          "$work/trivy" --version
+          "$work/trivy" image --input "$work/image.tar" --scanners vuln --format json \
+            --output "$work/scan.json" --exit-code 0 --timeout 7m
+          python3 - "$work" <<'PY'
+          import json, pathlib, sys, collections
+          p=pathlib.Path(sys.argv[1])
+          report=json.loads((p/'scan.json').read_text())
+          meta=json.loads((p/'cache/db/metadata.json').read_text())
+          results=report.get('Results') or []
+          if not results or not meta.get('UpdatedAt'):
+              raise SystemExit('CVE_INCOMPLETE: no results or database timestamp')
+          vulns=[v for r in results for v in (r.get('Vulnerabilities') or [])]
+          counts=dict(collections.Counter(v.get('Severity','UNKNOWN') for v in vulns))
+          blocked=[{'id':v.get('VulnerabilityID'),'severity':v.get('Severity'),'fix_available':bool(v.get('FixedVersion'))}
+                   for v in vulns if v.get('Severity')=='CRITICAL' or (v.get('Severity')=='HIGH' and v.get('FixedVersion'))]
+          print('CVE_SUMMARY='+json.dumps({'status':'SCAN_COMPLETED','scanner':'Trivy','db_updated_at':meta['UpdatedAt'],
+                                         'result_targets':len(results),'severity_counts':counts,
+                                         'blocking_findings':blocked,'scope':'PINNED_SYNTHETIC_IMAGE_ONLY'},sort_keys=True),flush=True)
+          if blocked:
+              raise SystemExit('CVE_GATE_FAIL: critical or fixable high finding; live execution withheld')
+          PY
+      - name: Check actual Docker configuration and runtime on synthetic containers
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          safe= bad=
+          cleanup() {
+            if [[ -n "$safe" ]]; then docker rm -f "$safe" >/dev/null || true; fi
+            if [[ -n "$bad" ]]; then docker rm -f "$bad" >/dev/null || true; fi
+          }
+          trap cleanup EXIT
+          docker info --format 'cgroups={{.CgroupVersion}} driver={{.CgroupDriver}}'
+          probe=$(cat <<'PY'
+          import json,os,pathlib,socket,errno
+          p=pathlib.Path('/sys/fs/cgroup')
+          fields={k:(p/k).read_text().strip() for k in ('cpu.max','memory.max','memory.swap.max','pids.max')}
+          q,period=map(int,fields['cpu.max'].split())
+          status=dict(x.split(':',1) for x in pathlib.Path('/proc/self/status').read_text().splitlines() if ':' in x)
+          interfaces=sorted(n for _,n in socket.if_nameindex())
+          probes={}
+          for fam,addr in ((socket.AF_INET,('192.0.2.1',443)),(socket.AF_INET6,('2001:db8::1',443,0,0))):
+              try:
+                  with socket.socket(fam,socket.SOCK_STREAM) as sock:
+                      sock.settimeout(2); sock.connect(addr)
+                  probes[str(fam)]=False
+              except OSError as e:
+                  probes[str(fam)]=e.errno in (errno.ENETUNREACH,errno.EHOSTUNREACH,errno.EAFNOSUPPORT,errno.EADDRNOTAVAIL)
+          checks={'cpu':q>0 and period>0 and q*2==period,'memory':fields['memory.max']=='134217728',
+                  'swap':fields['memory.swap.max']=='0','pids':fields['pids.max']=='64',
+                  'uid_gid':os.getuid()==os.getgid()==65534,'capabilities':all(int(status[k],16)==0 for k in ('CapInh','CapPrm','CapEff','CapBnd','CapAmb')),
+                  'no_new_privileges':status['NoNewPrivs'].strip()=='1','loopback_only':interfaces==['lo'],
+                  'ipv4_ipv6_blocked':all(probes.values()),'no_docker_socket':not pathlib.Path('/var/run/docker.sock').exists(),
+                  'read_only_root':any(x.split()[4]=='/' and 'ro' in x.split()[5].split(',') for x in pathlib.Path('/proc/self/mountinfo').read_text().splitlines())}
+          print('RUNTIME_SUMMARY='+json.dumps({'checks':checks,'limits':fields,'interfaces':interfaces,'scope':'SYNTHETIC_CONTAINER_ONLY'},sort_keys=True),flush=True)
+          if not all(checks.values()): raise SystemExit(2)
+          PY
+          )
+          safe=$(docker create --pull never --network none --memory 128m --memory-swap 128m \
+            --cpus 0.5 --pids-limit 64 --read-only --cap-drop ALL \
+            --security-opt no-new-privileges --user 65534:65534 --ipc private \
+            --cgroupns private --shm-size 64m --log-driver local --restart no \
+            "$TEST_IMAGE" python -B -u -c "$probe")
+          # Negative configuration is only created, never started, and has no host mounts.
+          bad=$(docker create --pull never --network none --memory 128m --memory-swap 128m \
+            --cpus 0.5 --pids-limit 64 --user 0:0 --log-driver local --restart no "$TEST_IMAGE" python -c 'pass')
+          python3 - "$safe" "$bad" <<'PY'
+          import json,subprocess,sys
+          keys='NetworkMode Links Dns DnsOptions DnsSearch ExtraHosts LogConfig Memory OomKillDisable OomScoreAdj MemoryReservation KernelMemory KernelMemoryTCP MemorySwap PidsLimit Ulimits NanoCpus CpuPeriod CpuQuota CpuRealtimePeriod CpuRealtimeRuntime CpuShares CpusetCpus CpusetMems Privileged ReadonlyRootfs MaskedPaths ReadonlyPaths CapDrop CapAdd Capabilities SecurityOpt Sysctls Annotations GroupAdd UsernsMode PidMode IpcMode UTSMode CgroupnsMode CgroupParent Isolation Binds Mounts VolumesFrom Tmpfs ShmSize VolumeDriver StorageOpt Devices DeviceRequests DeviceCgroupRules Runtime InitPath RestartPolicy PublishAllPorts PortBindings'.split()
+          def subset(d,fields):
+              return {k:d[k] for k in fields if k in d}
+          def snapshot(cid):
+              x=json.loads(subprocess.check_output(['docker','container','inspect',cid]))[0]
+              # Only synthetic containers, no raw inspect, Env, command, host paths or identifiers.
+              data={'HostConfig':subset(x['HostConfig'],keys),'Config':subset(x['Config'],['User','Volumes','ExposedPorts'])}
+              for k in ('Mounts','AppArmorProfile'):
+                  if k in x: data[k]=x[k]
+              if 'NetworkSettings' in x:
+                  n=x['NetworkSettings']; data['NetworkSettings']=subset(n,'IPAddress GlobalIPv6Address Gateway IPv6Gateway LinkLocalIPv6Address MacAddress Bridge IPPrefixLen GlobalIPv6PrefixLen LinkLocalIPv6PrefixLen Ports'.split())
+                  if 'Networks' in n:
+                      data['NetworkSettings']['Networks']={name:subset(v,'IPAddress GlobalIPv6Address Gateway IPv6Gateway MacAddress IPPrefixLen GlobalIPv6PrefixLen Aliases DNSNames Links IPAMConfig DriverOpts'.split()) if isinstance(v,dict) else v for name,v in n['Networks'].items()}
+              return [data]
+          safe,bad=map(snapshot,sys.argv[1:])
+          print('SAFE_SNAPSHOT='+json.dumps(safe,sort_keys=True),flush=True)
+          print('NEGATIVE_SNAPSHOT='+json.dumps(bad,sort_keys=True),flush=True)
+          if safe[0]['HostConfig']['ReadonlyRootfs'] is not True or bad[0]['HostConfig']['ReadonlyRootfs'] is not False or bad[0]['Config']['User']!='0:0':
+              raise SystemExit('configuration contrast not observed')
+          PY
+          docker start -a "$safe"
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$safe")" = 0
+          test "$(docker inspect --format '{{.State.Status}}' "$bad")" = created
+          echo 'LIVE_DOCKER_GATE=PASS_SYNTHETIC_PROFILE_ONLY'
